@@ -1,6 +1,7 @@
 # Python venv
 .venv/
 venv/
+.venv311
 
 # File gerated by Pyhton
 __pycache__/

@@ -14,3 +14,13 @@ influxdb3-python>=0.10
  
 # Load environment variables from a .env file (hosts, ports, passwords)
 python-dotenv>=1.0
+
+
+#visualisation dependencies
+streamlit
+plotly
+
+#other dependencies not added earlier
+osmnx
+joblib
+scikit-learn
