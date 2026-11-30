@@ -1,5 +1,5 @@
 """
-influx_writer.py — Writes the twin states (stream/states.py) to InfluxDB 3,
+influx_writer.py — Writes the twin states (twin/states.py) to InfluxDB 3,
 where the Streamlit dashboard (visualization/app.py) reads them.
 
 Tables in the database (default 'traffic_twin'). Every row is tagged with the

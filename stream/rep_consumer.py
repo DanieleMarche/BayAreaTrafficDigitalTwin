@@ -9,10 +9,10 @@ from confluent_kafka import Consumer, KafkaError, TopicPartition, OFFSET_END
 
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "ml"))
-sys.path.insert(0, str(Path(__file__).resolve().parent))   # stream/ (states.py, influx_writer.py)
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))   # repo root, for the twin/ package
 from predictor import SpeedForecaster  # noqa: E402
-from states import TwinStates, load_free_flow  # noqa: E402  (stream/states.py)
-from influx_writer import InfluxWriter  # noqa: E402  (stream/influx_writer.py)
+from twin.states import TwinStates, load_free_flow  # noqa: E402
+from twin.influx_writer import InfluxWriter  # noqa: E402
 
 # 1. Configuration
 BOOTSTRAP_SERVERS = 'localhost:9092'
@@ -153,7 +153,7 @@ for sensor_id, (u, v, key) in sensor_to_road_edge.items():
         f"highway={edge_data.get('highway', 'Unknown')}"
     )
 
-# 5. Twin state model (stream/states.py): one traffic state machine per sensor
+# 5. Twin state model (twin/states.py): one traffic state machine per sensor
 #    + the weather station (rain and visibility machines, derived condition)
 twin = TwinStates(SELECTED_SENSORS, load_free_flow())
 print(f"\nTwin state model initialised: {len(twin.traffic)} traffic sensors + weather station {WEATHER_STATION}")
