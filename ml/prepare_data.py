@@ -9,7 +9,7 @@ import pandas as pd
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 TRAFFIC_H5 = ROOT_DIR / "data" / "original_datasets" / "pems-bay.h5"
-SENSORS_SUBSET = ROOT_DIR / "data" / "processing" / "pems-bay-sensors-subset.csv"
+SENSORS_SUBSET = ROOT_DIR / "data" / "processing" / "pems_bay_subset_us101_45_v2.csv"
 WEATHER_CSV = ROOT_DIR / "data" / "original_datasets" / "SJC.csv"
 LOW_VISIBILITY_MILES = 3.0   # same threshold as the twin (rep_consumer.py)
 DISTANCES_CSV = ROOT_DIR / "data" / "original_datasets" / "distances_bay_2017.csv"
@@ -160,7 +160,7 @@ if __name__ == "__main__":
     print("\nNeighbours found for", sum(1 for v in neighbours.values() if v), "of", len(neighbours), "sensors")
     for s in list(neighbours)[:5]:
         print(f"  {s} -> {neighbours[s]}")
-    print("  400001 (straight-line fallback) ->", neighbours[400001])
+    print("  402359 (first NB sensor) ->", neighbours[402359])
 
     free_flow = free_flow_speeds(traffic, t_split)
     free_flow.rename("free_flow_mph").to_csv(FREE_FLOW_CSV, index_label="sensor_id")

@@ -1,19 +1,23 @@
 import json
+import time
 from pathlib import Path
 
 import networkx as nx
 import osmnx as ox
 import pandas as pd
-from confluent_kafka import Consumer, KafkaError, TopicPartition, OFFSET_BEGINNING
+from confluent_kafka import Consumer, KafkaError, TopicPartition, OFFSET_END
 
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "ml"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # stream/ (states.py, influx_writer.py)
 from predictor import SpeedForecaster  # noqa: E402
+from states import TwinStates, load_free_flow  # noqa: E402  (stream/states.py)
+from influx_writer import InfluxWriter  # noqa: E402  (stream/influx_writer.py)
 
 # 1. Configuration
 BOOTSTRAP_SERVERS = 'localhost:9092'
 ROOT_DIR = Path(__file__).resolve().parent.parent
-SENSORS_SUBSET = ROOT_DIR / "data" / "processing" / "pems-bay-sensors-subset.csv"
+SENSORS_SUBSET = ROOT_DIR / "data" / "processing" / "pems_bay_subset_us101_45_v2.csv"
 # PEMS-BAY sensor coordinates (no header: sensor_id, lat, lon)
 SENSOR_LOCATIONS_FILE = ROOT_DIR / "data" / "graph_sensor_locations_bay.csv"
 # Local cache of the OSM road network, so it is downloaded only once
@@ -149,83 +153,13 @@ for sensor_id, (u, v, key) in sensor_to_road_edge.items():
         f"highway={edge_data.get('highway', 'Unknown')}"
     )
 
-# 5. Step 3 Representation Model: the OSM road graph, with sensor state on its edges
-G = road_graph
+# 5. Twin state model (stream/states.py): one traffic state machine per sensor
+#    + the weather station (rain and visibility machines, derived condition)
+twin = TwinStates(SELECTED_SENSORS, load_free_flow())
+print(f"\nTwin state model initialised: {len(twin.traffic)} traffic sensors + weather station {WEATHER_STATION}")
 
-for sensor_id, (u, v, key) in sensor_to_road_edge.items():
-    G.edges[u, v, key]["sensor_id"] = sensor_id
-    G.edges[u, v, key]["current_speed"] = 65.0        # Default baseline
-    G.edges[u, v, key]["traffic_state"] = "FREE_FLOW"  # High-level inferred state
-
-print("\nRepresentation Graph Model Initialized.")
-print(f"Road intersections: {G.number_of_nodes()}")
-print(f"Road segments: {G.number_of_edges()}")
-print(f"Road segments with a sensor: {len(set(sensor_to_road_edge.values()))}")
-
-# 6a. Weather station entity (fed by the weather.SJC.* topics, which the producer replays from SJC.csv)
-RAIN_TIMEOUT = pd.Timedelta(hours=1)       # p01m is a 1-hour total and is only published when it rains
-STALE_AFTER = pd.Timedelta(hours=2)        # weather observations arrive roughly every hour
-LOW_VISIBILITY_MILES = 3.0                 # vsby is in miles
-PERIODIC_WEATHER = {"tmpc", "dwpc", "relh", "drct", "sped", "vsby"}  # event-based: p01m, gust, peak_wind_gust
-
-weather_station = {
-    "station": WEATHER_STATION,
-    "values": {},              # variable -> latest value
-    "updated": {},             # variable -> timestamp of that value
-    "rain": "UNKNOWN",         # DRY / RAIN
-    "visibility": "UNKNOWN",   # GOOD / LOW_VISIBILITY
-    "last_rain_ts": None,
-    "stale": [],               # periodic variables with no recent observation
-}
-
-# Relation: every traffic sensor is influenced by the (single) weather station
-for s in sensor_graph.nodes:
-    sensor_graph.nodes[s]["influenced_by"] = WEATHER_STATION
-
-
-def update_weather(variable, ts, value):
-    """Apply one weather reading to the station. Returns a list of events."""
-    weather_station["values"][variable] = value
-    weather_station["updated"][variable] = ts
-    events = []
-
-    if variable == "p01m":
-        # a p01m message only exists when it rains
-        weather_station["last_rain_ts"] = ts
-        if weather_station["rain"] != "RAIN":
-            weather_station["rain"] = "RAIN"
-            events.append("RainStarted")
-
-    elif variable == "vsby":
-        old = weather_station["visibility"]
-        new = "LOW_VISIBILITY" if value < LOW_VISIBILITY_MILES else "GOOD"
-        weather_station["visibility"] = new
-        if old != new and new == "LOW_VISIBILITY":
-            events.append("LowVisibilityStarted")
-        elif old == "LOW_VISIBILITY" and new == "GOOD":
-            events.append("LowVisibilityEnded")
-
-    return events
-
-
-def check_weather_timeouts(now, twin_start):
-    """Rules that depend on the passing of time, not on a message. Returns a list of events."""
-    events = []
-
-    # Rain has no 'stopped' message: it ends when no p01m arrived for RAIN_TIMEOUT
-    if weather_station["rain"] == "RAIN" and now - weather_station["last_rain_ts"] > RAIN_TIMEOUT:
-        weather_station["rain"] = "DRY"
-        events.append("RainEnded")
-    # Initial situation: if no rain was seen during the first RAIN_TIMEOUT, it is dry
-    elif weather_station["rain"] == "UNKNOWN" and now - twin_start > RAIN_TIMEOUT:
-        weather_station["rain"] = "DRY"
-
-    # Periodic variables become stale when not observed for STALE_AFTER
-    weather_station["stale"] = [
-        v for v in PERIODIC_WEATHER
-        if v not in weather_station["updated"] or now - weather_station["updated"][v] > STALE_AFTER
-    ]
-    return events
+# Output to InfluxDB, read by the Streamlit dashboard (the twin keeps running if InfluxDB is down)
+writer = InfluxWriter()
 
 # 6. Setup Kafka Consumer
 consumer_config = {
@@ -234,14 +168,15 @@ consumer_config = {
     'auto.offset.reset': 'earliest'
 }
 consumer = Consumer(consumer_config)
-# Automatic partition assignment wasn't working, so partition 0 of each topic is assigned manually
-partitions = [TopicPartition(topic, 0, OFFSET_BEGINNING) for topic in SENSOR_TOPICS + WEATHER_TOPICS]
+# Automatic partition assignment wasn't working, so partition 0 of each topic is assigned manually.
+# Start from the END of every topic: Kafka keeps all the old replays forever
+# (KAFKA_LOG_RETENTION_MS=-1), so only a replay started AFTER this consumer is followed.
+partitions = [TopicPartition(topic, 0, OFFSET_END) for topic in SENSOR_TOPICS + WEATHER_TOPICS]
 consumer.assign(partitions)
 
-twin_clock = None   # latest timestamp received (the twin's 'now')
-twin_start = None   # first timestamp received
+active_run = None   # run_id of the replay being followed; messages of other runs are ignored
 
-# 6b. ML enrichment: speed forecasts stored on each sensor node of the twin
+# 7. ML enrichment: speed forecasts, turned into forecast states by the twin
 forecaster = SpeedForecaster()
 speed_history = {}        # timestamp -> {sensor_id: speed}, the last hour of readings
 last_forecast_ts = None   # latest 5-minute step that already has forecasts
@@ -257,92 +192,97 @@ def run_forecast(step_ts):
     if len(window) < forecaster.history_needed:
         return False
 
-    rain = weather_station["values"].get("p01m", 0.0) if weather_station["rain"] == "RAIN" else 0.0
-    visibility = weather_station["values"].get("vsby", 10.0)
+    # Weather input of the speed+weather model, from the twin's weather machines
+    rain = twin.weather.rain.mm
+    visibility = twin.weather.visibility.miles if twin.weather.visibility.miles is not None else 10.0
     forecasts = forecaster.predict(window, rain_mm=rain, visibility_miles=visibility)
 
     for s, f in forecasts.items():
-        if s in sensor_graph:
-            sensor_graph.nodes[s]["forecast"] = f
-            sensor_graph.nodes[s]["forecast_made_at"] = step_ts
+        if s in twin.traffic:
+            # the speed-only model is used for the states (same accuracy, see ml/models/results.csv)
+            speeds = {"15min": f["speed_15min"], "30min": f["speed_30min"]}
+            twin.traffic[s].set_forecast(speeds)
+            writer.forecast(s, step_ts, speeds, twin.traffic[s].forecast)
 
     example = next(iter(forecasts))
     print(f"FORECAST [{step_ts}] {len(forecasts)} sensors | e.g. {example}: "
         f"now {window[example].iloc[-1]:.1f} -> +15 {forecasts[example]['speed_15min']} "
-        f"/ +30 {forecasts[example]['speed_30min']} mph")
+        f"/ +30 {forecasts[example]['speed_30min']} mph | {twin.traffic[example].forecast}")
     return True
 
-print("\nListening for live streaming traffic updates from Kafka...")
 
+print("\nListening for live streaming traffic updates from Kafka (start stream/producer.py now)...")
+
+WAIT_LOG_EVERY_S = 10.0
+last_log = time.monotonic()
+last_flush_ts = None   # timestamp of the last InfluxDB write
 try:
     while True:
         msg = consumer.poll(1.0)  # Wait up to 1 second for a message
 
         if msg is None:
-            print("No message received in the last second...")
+            if time.monotonic() - last_log > WAIT_LOG_EVERY_S:
+                print("Waiting for messages...")
+                last_log = time.monotonic()
             continue
         if msg.error():
             if msg.error().code() == KafkaError._PARTITION_EOF:
                 continue
             print(f"Kafka Error: {msg.error()}")
             break
+        last_log = time.monotonic()
 
         # Parse the incoming sensor message
         data = json.loads(msg.value().decode('utf-8'))
-        #print("GOT", msg.topic(), data.get("ts")) #this is just for debugging, it prints every message incase it doesnt load
+        run_id = data.get("run_id", "unknown")
+        if active_run is None:
+            active_run = run_id
+            writer.run_id = run_id
+            print(f"Following replay run {run_id}")
+        elif run_id != active_run:
+            continue   # message of another replay
         ts = pd.Timestamp(data["ts"])
 
-        # Twin clock: always the most recent timestamp seen on any topic
-        if twin_start is None:
-            twin_start = ts
-        if twin_clock is None or ts > twin_clock:
-            twin_clock = ts
-
-        # Time-based weather rules run on every message, traffic included
-        for event in check_weather_timeouts(twin_clock, twin_start):
-            print(f"EVENT [{twin_clock}] {event} at {WEATHER_STATION}")
+        # One write to InfluxDB per time step: flush when the first message of a newer timestamp arrives
+        if last_flush_ts is None or ts > last_flush_ts:
+            writer.flush()
+            last_flush_ts = ts
 
         if msg.topic().startswith("weather."):
             variable = data["variable"].replace("-", "_")   # back to the SJC.csv column name
             value = float(data["value"])
-            for event in update_weather(variable, ts, value):
-                print(f"EVENT [{ts}] {event} at {WEATHER_STATION}")
+            events = twin.on_weather(variable, ts, value)
+            writer.weather(twin, ts)
             print(f"[{ts}] Weather {variable} = {value} {data.get('unit') or ''} | "
-                f"rain={weather_station['rain']} visibility={weather_station['visibility']}")
-            continue   # weather handled; skip the traffic code below
-        run_id = data.get("run_id", "unknown")
-        # TrafficSensor payload: sensor_id is a string, the reading is in 'value', time in 'ts'
-        sensor_id = int(data['sensor_id'])
-        timestamp = data['ts']
-        speed = data['value']
+                f"condition={twin.weather.condition} rain={twin.weather.rain.state} "
+                f"visibility={twin.weather.visibility.state}")
+        else:
+            # TrafficSensor payload: sensor_id is a string, the reading is in 'value', time in 'ts'
+            sensor_id = int(data['sensor_id'])
+            speed = float(data['value'])
+            if sensor_id not in twin.traffic:
+                continue
+            events = twin.on_traffic(sensor_id, ts, speed)
+            writer.sensor(twin, sensor_id, ts)
 
-        if sensor_id not in sensor_to_road_edge:
-            continue  # Sensor without a known location
+            # Remember the reading (0 = missing in PEMS-BAY, NaN as in training),
+            # then forecast every 5-minute step that is complete
+            speed_history.setdefault(ts, {})[sensor_id] = speed if speed > 0 else float("nan")
+            complete = [t for t in speed_history
+                        if (last_forecast_ts is None or t > last_forecast_ts)
+                        and (len(speed_history[t]) == N_SENSORS or t < ts)]
+            for step_ts in sorted(complete):
+                if run_forecast(step_ts):
+                    last_forecast_ts = step_ts
+            for old in [t for t in speed_history if t < ts - pd.Timedelta(hours=1)]:
+                del speed_history[old]
 
-        # 7. Update the Representation Model State
-        # Derive higher-level context from raw numbers as required by Step 3
-        derived_state = "CONGESTED" if speed < 45.0 else "FREE_FLOW"
-
-        u, v, key = sensor_to_road_edge[sensor_id]
-        G.edges[u, v, key]['current_speed'] = speed
-        G.edges[u, v, key]['traffic_state'] = derived_state
-
-        # Remember the reading, then forecast every 5-minute step that is complete
-        speed_history.setdefault(ts, {})[sensor_id] = speed
-        complete = [t for t in speed_history
-                    if (last_forecast_ts is None or t > last_forecast_ts)
-                    and (len(speed_history[t]) == N_SENSORS or t < ts)]
-        for step_ts in sorted(complete):
-            if run_forecast(step_ts):
-                last_forecast_ts = step_ts
-        for old in [t for t in speed_history if t < ts - pd.Timedelta(hours=1)]:
-            del speed_history[old]
-
-        # 8. Print Verification Log
-        #print(f"[Run: {run_id[:8]}][{timestamp}] Topic: {msg.topic()} -> "
-        #   f"Sensor {sensor_id} (edge {u}->{v}) updated: {speed} MPH | State: {derived_state}")
+        for event in events:
+            print(f"EVENT [{twin.clock}] {event}")
+            writer.event(twin.clock, event)
 
 except KeyboardInterrupt:
     print("\nStopping Consumer...")
 finally:
     consumer.close()
+    writer.close()

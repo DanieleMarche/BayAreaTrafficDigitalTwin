@@ -19,7 +19,7 @@ RUN_ID = str(uuid.uuid4())
 
 TRAFFIC_H5 = ROOT_DIR / "data" / "original_datasets" / "pems-bay.h5"
 WEATHER_CSV = ROOT_DIR / "data" / "original_datasets" / "SJC.csv"
-SENSORS_SUBSET = ROOT_DIR / "data" / "processing" / "pems-bay-sensors-subset.csv"
+SENSORS_SUBSET = ROOT_DIR / "data" / "processing" / "pems_bay_subset_us101_45_v2.csv"
 
 WEATHER_TIMESTAMP_COL = "valid"
 WEATHER_STATION_COL = "station"
