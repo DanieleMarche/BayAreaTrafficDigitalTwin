@@ -6,6 +6,10 @@ import osmnx as ox
 import pandas as pd
 from confluent_kafka import Consumer, KafkaError, TopicPartition, OFFSET_BEGINNING
 
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "ml"))
+from predictor import SpeedForecaster  # noqa: E402
+
 # 1. Configuration
 BOOTSTRAP_SERVERS = 'localhost:9092'
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -237,6 +241,37 @@ consumer.assign(partitions)
 twin_clock = None   # latest timestamp received (the twin's 'now')
 twin_start = None   # first timestamp received
 
+# 6b. ML enrichment: speed forecasts stored on each sensor node of the twin
+forecaster = SpeedForecaster()
+speed_history = {}        # timestamp -> {sensor_id: speed}, the last hour of readings
+last_forecast_ts = None   # latest 5-minute step that already has forecasts
+N_SENSORS = len(SELECTED_SENSORS)
+
+
+def run_forecast(step_ts):
+    """Forecast all sensors from the readings up to step_ts. Returns False if not enough history yet."""
+    window = pd.DataFrame.from_dict(speed_history, orient="index").sort_index()
+    window.index = pd.DatetimeIndex(window.index)
+    window = window[window.index <= step_ts].tail(forecaster.history_needed)
+    window = window.reindex(columns=forecaster.sensors)
+    if len(window) < forecaster.history_needed:
+        return False
+
+    rain = weather_station["values"].get("p01m", 0.0) if weather_station["rain"] == "RAIN" else 0.0
+    visibility = weather_station["values"].get("vsby", 10.0)
+    forecasts = forecaster.predict(window, rain_mm=rain, visibility_miles=visibility)
+
+    for s, f in forecasts.items():
+        if s in sensor_graph:
+            sensor_graph.nodes[s]["forecast"] = f
+            sensor_graph.nodes[s]["forecast_made_at"] = step_ts
+
+    example = next(iter(forecasts))
+    print(f"FORECAST [{step_ts}] {len(forecasts)} sensors | e.g. {example}: "
+        f"now {window[example].iloc[-1]:.1f} -> +15 {forecasts[example]['speed_15min']} "
+        f"/ +30 {forecasts[example]['speed_30min']} mph")
+    return True
+
 print("\nListening for live streaming traffic updates from Kafka...")
 
 try:
@@ -254,7 +289,7 @@ try:
 
         # Parse the incoming sensor message
         data = json.loads(msg.value().decode('utf-8'))
-        #print("GOT", msg.topic(), data.get("ts"))
+        #print("GOT", msg.topic(), data.get("ts")) #this is just for debugging, it prints every message incase it doesnt load
         ts = pd.Timestamp(data["ts"])
 
         # Twin clock: always the most recent timestamp seen on any topic
@@ -291,6 +326,17 @@ try:
         u, v, key = sensor_to_road_edge[sensor_id]
         G.edges[u, v, key]['current_speed'] = speed
         G.edges[u, v, key]['traffic_state'] = derived_state
+
+        # Remember the reading, then forecast every 5-minute step that is complete
+        speed_history.setdefault(ts, {})[sensor_id] = speed
+        complete = [t for t in speed_history
+                    if (last_forecast_ts is None or t > last_forecast_ts)
+                    and (len(speed_history[t]) == N_SENSORS or t < ts)]
+        for step_ts in sorted(complete):
+            if run_forecast(step_ts):
+                last_forecast_ts = step_ts
+        for old in [t for t in speed_history if t < ts - pd.Timedelta(hours=1)]:
+            del speed_history[old]
 
         # 8. Print Verification Log
         #print(f"[Run: {run_id[:8]}][{timestamp}] Topic: {msg.topic()} -> "

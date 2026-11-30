@@ -1,0 +1,7 @@
+horizon,model,MAE,RMSE,MAE_congested
+15min,persistence (baseline),1.61,3.4,4.85
+15min,speed,1.38,2.7,4.22
+15min,speed_weather,1.38,2.71,4.24
+30min,persistence (baseline),2.24,5.1,7.39
+30min,speed,1.78,3.61,5.93
+30min,speed_weather,1.78,3.63,5.97
