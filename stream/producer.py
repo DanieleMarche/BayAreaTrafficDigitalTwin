@@ -1,3 +1,5 @@
+import argparse
+import re
 import sys
 import time
 import h5py
@@ -14,7 +16,48 @@ from sensor_simulator.sensors import ReplayClock, Sensor, TrafficSensor, Weather
 
 # === CONFIGURATION ===
 BOOTSTRAP_SERVERS = 'localhost:9092'
-REPLAY_SPEED = 60.0  # 60x speed: 5 minutes of data replayed in 5 seconds
+DATA_TZ = "America/Los_Angeles"
+## Command-line arguments
+parser = argparse.ArgumentParser(description="Replay PEMS-BAY traffic and SJC weather through Kafka")
+
+# speed, default is 60
+parser.add_argument("--speed", type=float, default=60.0,
+                    help="replay multiplier: 60 = 5 minutes of data every 5 seconds (default 60)")
+
+# start time, default is 2017-01-01 00:00 as first datetime in the dataset 
+parser.add_argument("--start", default=None,
+                    help="first timestamp to replay, Bay Area local time, e.g. 2017-05-26 or '2017-06-07 06:00'")
+
+# end time, default is 2017-06-30 23:55 as last datetime in the dataset
+parser.add_argument("--end", default=None,
+                    help="last timestamp to replay (included), same format as --start; "
+                         "a date without time includes the whole day")
+
+args = parser.parse_args()
+
+# handling invalid speed values
+if args.speed <= 0:
+    parser.error("--speed must be > 0")
+
+#handle invalid start/end timestamps
+try:
+    start_arg = pd.Timestamp(args.start, tz=DATA_TZ) if args.start else None
+    end_arg = None
+    if args.end:
+        end_naive = pd.Timestamp(args.end)
+        # date without time (e.g. 2017-06-07): include the whole day.
+        # Computed on the naive timestamp so DST days (23h/25h) are handled correctly
+        if re.fullmatch(r"\d{4}-\d{1,2}-\d{1,2}", args.end.strip()):
+            end_naive = end_naive + pd.Timedelta(days=1) - pd.Timedelta(nanoseconds=1)
+        end_arg = end_naive.tz_localize(DATA_TZ)
+except ValueError as e:
+    parser.error(f"invalid date: {e}")
+
+if start_arg is not None and end_arg is not None and start_arg >= end_arg:
+    parser.error(f"--start ({start_arg}) must be before --end ({end_arg})")
+
+
+REPLAY_SPEED = args.speed
 RUN_ID = str(uuid.uuid4())
 
 TRAFFIC_H5 = ROOT_DIR / "data" / "original_datasets" / "pems-bay.h5"
@@ -23,8 +66,6 @@ SENSORS_SUBSET = ROOT_DIR / "data" / "processing" / "pems_bay_subset_us101_45_v2
 
 WEATHER_TIMESTAMP_COL = "valid"
 WEATHER_STATION_COL = "station"
-# Time zone of the replay; all published timestamps are ISO-8601 with offset
-DATA_TZ = "America/Los_Angeles"
 
 # Units of the ASOS/METAR columns (Iowa Environmental Mesonet export)
 WEATHER_UNITS = {
@@ -48,8 +89,6 @@ print(f"Starting replay run: {RUN_ID}")
 
 # Step 1 Compliance: Filter down to the selected sensors 
 SELECTED_SENSORS = pd.read_csv(SENSORS_SUBSET)['sensor_id'].tolist()
-# LEGACY (no longer used): old traffic topics, now TrafficSensor publishes on traffic.<id>.speed
-# SENSOR_TOPICS = [f"sensor-{s}" for s in SELECTED_SENSORS]
 
 # Initialize Kafka Client
 producer = Producer({'bootstrap.servers': BOOTSTRAP_SERVERS})
@@ -60,16 +99,29 @@ print("Loading H5 dataset...")
 # so the frame is rebuilt directly from the HDF5 arrays
 with h5py.File(TRAFFIC_H5, 'r') as f:
     g = f['speed']
+    # only the first column of the HDF5 dataset is used as the index, the rest are the sensor readings
+    index = pd.to_datetime(g['axis1'][:]).tz_localize(
+        DATA_TZ, ambiguous="infer", nonexistent="raise")
+    data_start, data_end = index[0], index[-1]
+    start = start_arg if start_arg is not None else data_start
+    end = end_arg if end_arg is not None else data_end
+    if end < data_start or start > data_end:
+        parser.error(f"the dataset covers {data_start:%Y-%m-%d %H:%M} -> {data_end:%Y-%m-%d %H:%M}")
+
+    # 2) solo le righe della finestra richiesta
+    i0 = index.searchsorted(start, side="left")
+    i1 = index.searchsorted(end, side="right")
     df = pd.DataFrame(
-        g['block0_values'][:],
-        index=pd.to_datetime(g['axis1'][:]),  # int64 nanoseconds since epoch
+        g['block0_values'][i0:i1],
+        index=index[i0:i1],
         columns=g['block0_items'][:],
     )[SELECTED_SENSORS]
+    if df.empty:
+        parser.error(f"no data between {start} and {end}")
 
-# PEMS-BAY timestamps are Bay Area local time WITH daylight saving time
-# (02:00-02:55 of 2017-03-12 does not exist). Making them timezone-aware turns
-# T - T0 into real elapsed time, so the DST jump is a normal 5-minute step.
-df.index = df.index.tz_localize(DATA_TZ, ambiguous="infer", nonexistent="raise")
+hours = (df.index[-1] - df.index[0]).total_seconds() / 3600
+print(f"Replay window: {df.index[0]} -> {df.index[-1]} ({hours:.1f} h of data, "
+      f"~{hours * 60 / REPLAY_SPEED:.1f} real minutes at {REPLAY_SPEED}x)")
 
 # Step 2 Formula Variables
 T0 = df.index[0]         # Dataset start time
