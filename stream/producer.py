@@ -1,5 +1,6 @@
 import argparse
-import re
+import math
+import math
 import sys
 import time
 import h5py
@@ -17,7 +18,9 @@ from sensor_simulator.sensors import ReplayClock, Sensor, TrafficSensor, Weather
 # === CONFIGURATION ===
 BOOTSTRAP_SERVERS = 'localhost:9092'
 DATA_TZ = "America/Los_Angeles"
-## Command-line arguments
+
+## === Command-line arguments ===
+
 parser = argparse.ArgumentParser(description="Replay PEMS-BAY traffic and SJC weather through Kafka")
 
 # speed, default is 60
@@ -30,39 +33,40 @@ parser.add_argument("--start", default=None,
 
 # end time, default is 2017-06-30 23:55 as last datetime in the dataset
 parser.add_argument("--end", default=None,
-                    help="last timestamp to replay (included), same format as --start; "
-                         "a date without time includes the whole day")
+                    help="last timestamp to replay (included), same format as --start")
 
 args = parser.parse_args()
 
 # handling invalid speed values
 if args.speed <= 0:
     parser.error("--speed must be > 0")
+    
+if not math.isfinite(args.speed) or args.speed <= 0:
+    parser.error("--speed must be a finite positive number")
 
 #handle invalid start/end timestamps
 try:
     start_arg = pd.Timestamp(args.start, tz=DATA_TZ) if args.start else None
-    end_arg = None
-    if args.end:
-        end_naive = pd.Timestamp(args.end)
-        # date without time (e.g. 2017-06-07): include the whole day.
-        # Computed on the naive timestamp so DST days (23h/25h) are handled correctly
-        if re.fullmatch(r"\d{4}-\d{1,2}-\d{1,2}", args.end.strip()):
-            end_naive = end_naive + pd.Timedelta(days=1) - pd.Timedelta(nanoseconds=1)
-        end_arg = end_naive.tz_localize(DATA_TZ)
+    end_arg = pd.Timestamp(args.end, tz=DATA_TZ) if args.end else None
 except ValueError as e:
     parser.error(f"invalid date: {e}")
+except Exception as e:
+    parser.error(f"error parsing date: {e}")
 
 if start_arg is not None and end_arg is not None and start_arg >= end_arg:
     parser.error(f"--start ({start_arg}) must be before --end ({end_arg})")
 
 
 REPLAY_SPEED = args.speed
+
+# giving a unique id to every replay run
 RUN_ID = str(uuid.uuid4())
 
+## === DATASET PATHS ===
 TRAFFIC_H5 = ROOT_DIR / "data" / "original_datasets" / "pems-bay.h5"
 WEATHER_CSV = ROOT_DIR / "data" / "original_datasets" / "SJC.csv"
 SENSORS_SUBSET = ROOT_DIR / "data" / "processing" / "pems_bay_subset_us101_45_v2.csv"
+
 
 WEATHER_TIMESTAMP_COL = "valid"
 WEATHER_STATION_COL = "station"
@@ -79,6 +83,7 @@ WEATHER_UNITS = {
     "gust": "mph",            # wind gust
     "peak_wind_gust": "mph",  # peak wind gust
 }
+
 # Variables published only when the event happens:
 #   p01m                  -> only when it rains (value != 0)
 #   gust, peak_wind_gust  -> reported by the station only when a gust occurs
@@ -86,7 +91,6 @@ WEATHER_UNITS = {
 WEATHER_EVENT_VARIABLES = {"p01m", "gust", "peak_wind_gust"}
 
 print(f"Starting replay run: {RUN_ID}")
-
 # Step 1 Compliance: Filter down to the selected sensors 
 SELECTED_SENSORS = pd.read_csv(SENSORS_SUBSET)['sensor_id'].tolist()
 
@@ -95,6 +99,7 @@ producer = Producer({'bootstrap.servers': BOOTSTRAP_SERVERS})
 
 # Load and slice data
 print("Loading H5 dataset...")
+
 # pems-bay.h5 was written by pandas 0.15 and pd.read_hdf fails on it with pandas >= 3,
 # so the frame is rebuilt directly from the HDF5 arrays
 with h5py.File(TRAFFIC_H5, 'r') as f:
@@ -108,7 +113,7 @@ with h5py.File(TRAFFIC_H5, 'r') as f:
     if end < data_start or start > data_end:
         parser.error(f"the dataset covers {data_start:%Y-%m-%d %H:%M} -> {data_end:%Y-%m-%d %H:%M}")
 
-    # 2) solo le righe della finestra richiesta
+    # only the rows between start and end are kept, the rest is discarded
     i0 = index.searchsorted(start, side="left")
     i1 = index.searchsorted(end, side="right")
     df = pd.DataFrame(
@@ -119,6 +124,7 @@ with h5py.File(TRAFFIC_H5, 'r') as f:
     if df.empty:
         parser.error(f"no data between {start} and {end}")
 
+# print the replay window and the approximate real time it will take to replay it
 hours = (df.index[-1] - df.index[0]).total_seconds() / 3600
 print(f"Replay window: {df.index[0]} -> {df.index[-1]} ({hours:.1f} h of data, "
       f"~{hours * 60 / REPLAY_SPEED:.1f} real minutes at {REPLAY_SPEED}x)")
@@ -196,50 +202,6 @@ print(f"Starting historical replay at {REPLAY_SPEED}x speed...")
 clock.start(delay_s=1.0)
 for s in all_sensors:
     s.start()
-
-# === LEGACY TRAFFIC REPLAY (no longer used) ===
-# Replaced by the TrafficSensor threads above. To re-enable it, also restore
-# `import json` and SENSOR_TOPICS (and add SENSOR_TOPICS to all_topics).
-#
-# try:
-#     for T, row in df.iterrows():
-#         # Exact wall-clock target time from the shared clock:
-#         # t_target = t0 + (T - T0) / speed
-#         t_target = clock.wall_time(T.to_pydatetime())
-#
-#         # Wait until wall-clock time catches up to the target cadence
-#         delay = t_target - time.monotonic()
-#         if delay > 0:
-#             time.sleep(delay)
-#
-#         # Step 2 Compliance: Publish each sensor reading as an individual message to its OWN topic
-#         for sensor_id, speed_val in row.items():
-#             topic_name = f"sensor-{sensor_id}"
-#
-#             payload = {
-#                 "run_id": RUN_ID,
-#                 "sensor_id": int(sensor_id),
-#                 "timestamp": T.isoformat(),
-#                 "speed": float(speed_val)
-#             }
-#
-#             producer.produce(
-#                 topic=topic_name,
-#                 key=str(sensor_id).encode('utf-8'),
-#                 value=json.dumps(payload).encode('utf-8')
-#             )
-#
-#         # also serves the delivery callbacks of the weather sensors
-#         producer.poll(0)
-#         print(f"[Replay Time: {T}] Broadcasted individual streams for {len(SELECTED_SENSORS)} sensors.")
-# except KeyboardInterrupt:
-#     print("Stopping replay...")
-# finally:
-#     for s in weather_sensors:
-#         s.stop()
-#     for s in weather_sensors:
-#         s.join()
-#     producer.flush()
 
 # === REPLAY ===
 # Every sensor (traffic and weather) is its own thread publishing on its own topic.
