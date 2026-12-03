@@ -1,6 +1,6 @@
 """
-influx_writer.py — Writes the twin states (twin/states.py) to InfluxDB 3,
-where the Streamlit dashboard (visualization/app.py) reads them.
+influx_writer.py — Writes the twin states (twin/states.py, twin/corridor.py) to InfluxDB 3,
+where the Streamlit dashboard (visualization/dash.py) reads them.
 
 Tables in the database (default 'traffic_twin'). Every row is tagged with the
 run_id of the replay; its time is the EVENT time of the dataset (2017), in UTC.
@@ -8,7 +8,10 @@ run_id of the replay; its time is the EVENT time of the dataset (2017), in UTC.
     sensor_state    one row per traffic reading       tags: sensor_id, run_id
     forecast        one row per sensor per 5-min step  tags: sensor_id, run_id  (time = when it was made)
     weather_state   one row per weather reading        tags: station, run_id
-    events          one row per state transition       tags: kind (sensor/weather), run_id
+    direction_state one row per direction per step     tags: direction, run_id
+    queue_state     one row per active queue per step  tags: queue_id, direction, run_id
+    events          one row per state transition       tags: kind (sensor/weather/direction/queue), source, run_id
+    runs            one row per replay                 tags: run_id  (time = REAL time the replay started)
 
 Points are buffered and written in batches (flush()). If InfluxDB cannot be
 reached, a warning is printed and the writer disables itself: the twin keeps running.
@@ -37,7 +40,8 @@ class InfluxWriter:
     def __init__(self, host: str = INFLUX_HOST, database: str = INFLUX_DATABASE, token: str = INFLUX_TOKEN):
         self.run_id = "unknown"   # set by the consumer when the first message arrives
         self.buffer: list[Point] = []
-        self._event_count: dict = {}   # (source, time) -> events already written at that time
+        self._event_ts = None          # time of the latest events...
+        self._event_count: dict = {}   # ...and source -> events already written at that time
         try:
             # write_no_sync: InfluxDB 3 answers immediately instead of waiting for its WAL flush
             # (~1 s per write), so the consumer keeps up with the replay; no_sync needs the v3 write API.
@@ -55,6 +59,14 @@ class InfluxWriter:
             self.buffer.append(point)
             if len(self.buffer) >= MAX_BUFFER:
                 self.flush()
+
+    def start_run(self, run_id: str, start, forecast_from) -> None:
+        """A new replay: tag the next rows with its run_id.
+        forecast_from: end of the ML training period, no forecasts before it."""
+        self.flush()
+        self.run_id = run_id
+        self._add(Point("runs").tag("run_id", run_id).field("start", str(start))
+                  .field("forecast_from", str(forecast_from)).time(pd.Timestamp.now("UTC").to_pydatetime()))
 
     def sensor(self, twin, sensor_id: int, ts) -> None:
         t = twin.traffic[sensor_id]
@@ -80,17 +92,37 @@ class InfluxWriter:
             p = p.field("visibility_miles", float(w.visibility.miles))
         self._add(p)
 
+    def corridor(self, corridor) -> None:
+        """Directions and active queues, at the latest complete step."""
+        ts = utc(corridor.last_ts)
+        for name, d in corridor.directions.items():
+            queues = corridor.queues_of(name)
+            p = (Point("direction_state").tag("direction", name).tag("run_id", self.run_id)
+                 .field("state", d.state).field("state_code", d.code)
+                 .field("queue_km", float(corridor.queue_km(name))).field("n_queues", len(queues)).time(ts))
+            if d.travel_min is not None:
+                p = p.field("travel_min", d.travel_min).field("delay_min", d.delay_min)
+            self._add(p)
+            for q in queues:
+                self._add(Point("queue_state").tag("queue_id", q.queue_id).tag("direction", name)
+                          .tag("run_id", self.run_id).field("state", q.state)
+                          .field("km", q.km).field("max_km", q.max_km)
+                          .field("start_km", q.tail.start_km).field("end_km", q.head.end_km)
+                          .field("tail_sensor", str(q.tail.sensor_id)).field("head_sensor", str(q.head.sensor_id))
+                          .field("age_min", (corridor.last_ts - q.started).total_seconds() / 60).time(ts))
+
     def event(self, ts, text: str) -> None:
-        """text as produced by TwinStates, e.g. 'sensor 402359: SLOW -> CONGESTED'
-        or 'weather SJC rain: DRY -> RAIN'."""
+        """text as produced by TwinStates, e.g. 'sensor 402359: SLOW -> CONGESTED',
+        'weather SJC rain: DRY -> RAIN', 'direction NB: FREE_FLOW -> SLOW' or 'queue NB-3: GROWING 2.5 -> 4.1 km'."""
         words = text.split()
-        kind = words[0]                                                  # 'sensor' or 'weather'
-        source = words[1].rstrip(":") if kind == "sensor" else words[2].rstrip(":")   # sensor id / machine
+        kind = words[0]
+        source = words[2 if kind == "weather" else 1].rstrip(":")   # sensor id / direction / queue id / machine
         # InfluxDB keeps ONE row per (table, tags, time): events with the same source and time
         # (e.g. A -> UNKNOWN -> B in the same step) get a 1 ns offset so none is overwritten
-        key = (source, pd.Timestamp(ts))
-        n = self._event_count.get(key, 0)
-        self._event_count[key] = n + 1
+        if ts != self._event_ts:
+            self._event_ts, self._event_count = ts, {}
+        n = self._event_count.get(source, 0)
+        self._event_count[source] = n + 1
         self._add(Point("events").tag("kind", kind).tag("source", source).tag("run_id", self.run_id)
                   .field("text", text).time(pd.Timestamp(ts).value + n))   # int = ns since epoch (UTC)
 
@@ -103,7 +135,6 @@ class InfluxWriter:
             self.enabled = False
             print(f"WARNING: InfluxDB write failed, output disabled for this run ({e})")
         self.buffer = []
-        self._event_count = {}   # events of older steps can no longer collide
 
     def close(self) -> None:
         self.flush()

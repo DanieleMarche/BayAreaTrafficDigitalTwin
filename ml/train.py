@@ -66,7 +66,8 @@ if __name__ == "__main__":
             model.fit(tr[cols], tr[target])
             r = evaluate(te[target], model.predict(te[cols]), congested)
             results.append({"horizon": horizon, "model": name, **r})
-            joblib.dump({"model": model, "features": cols, "horizon": horizon},
+            # train_end: the live twin must not use the model on data before this
+            joblib.dump({"model": model, "features": cols, "horizon": horizon, "train_end": t_split},
                         MODELS_DIR / f"{name}_{horizon}.joblib")
             print(f"  trained '{name}': MAE {r['MAE']:.2f} mph")
 

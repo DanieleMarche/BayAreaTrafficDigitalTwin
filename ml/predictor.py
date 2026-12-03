@@ -18,6 +18,8 @@ class SpeedForecaster:
         self.models = {(v, h): joblib.load(MODELS_DIR / f"{v}_{h}.joblib")
             for v in VARIANTS for h in HORIZONS}
         self.history_needed = N_LAGS + 1
+        # End of the training period: forecasts before it would be on data the models have already seen
+        self.train_end = max(m["train_end"] for m in self.models.values())
 
     def predict(self, recent_speeds: pd.DataFrame, rain_mm: float, visibility_miles: float) -> dict:
         """recent_speeds: last N_LAGS+1 timestamps (rows) x all sensors (columns), in mph.

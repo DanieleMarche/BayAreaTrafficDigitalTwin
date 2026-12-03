@@ -28,6 +28,8 @@ Weather (SJC station): two separate machines + one derived condition.
         GOOD         otherwise
         UNKNOWN      only when BOTH rain and visibility are UNKNOWN
 
+The states of the road above the single sensors (directions and queues) are in corridor.py.
+
 All machines are driven by EVENT time (the 'ts' of the messages), not by the
 wall clock, so a replay at any speed gives the same states.
 """
@@ -257,13 +259,20 @@ class WeatherState:
 # Container: all sensors + the weather station
 # --------------------------------------------------------------------------- #
 class TwinStates:
-    """All the states of the twin. Feed it with on_traffic / on_weather, read snapshot()."""
+    """All the states of the twin. Feed it with on_traffic / on_weather, read snapshot().
 
-    def __init__(self, sensor_ids, free_flow: dict[int, float] | None = None, station: str = "SJC"):
+    corridor (twin/corridor.py, optional): directions and queues, updated once per time step:
+    when all the sensors have reported, or when the next step begins if some of them are silent."""
+
+    def __init__(self, sensor_ids, free_flow: dict[int, float] | None = None, station: str = "SJC",
+                 corridor=None):
         free_flow = free_flow or {}
         self.traffic = {s: TrafficState(s, free_flow.get(s, DEFAULT_FREE_FLOW_MPH)) for s in sensor_ids}
         self.weather = WeatherState(station)
+        self.corridor = corridor
         self.clock = None   # latest event time seen
+        self._step_ts = None            # traffic step being received...
+        self._reported: set = set()     # ...and the sensors that have already reported in it
 
     def _weather_events(self, changes) -> list[str]:
         return [f"weather {self.weather.station} {name}: {old} -> {new}" for name, old, new in changes]
@@ -278,10 +287,37 @@ class TwinStates:
                 events.append(f"sensor {s.sensor_id}: {t[0]} -> {t[1]}")
         return events + self._weather_events(self.weather.check_timeout(self.clock))
 
+    def initialise(self, traffic: dict, weather: dict) -> None:
+        """Initial situation: run the state machines on the readings just before the replay, so
+        the twin starts in the state it would be in if it had already been running.
+        traffic: {sensor_id: [(ts, speed), ...]}, weather: {variable: [(ts, value), ...]}.
+        The transitions are not returned: they happened before the replay."""
+        readings = [(ts, self.on_traffic, s, v) for s, rows in traffic.items() for ts, v in rows]
+        readings += [(ts, self.on_weather, var, v) for var, rows in weather.items() for ts, v in rows]
+        for ts, handler, source, value in sorted(readings, key=lambda r: r[0]):
+            handler(source, ts, value)
+
+    def _close_step(self) -> list[str]:
+        """The sensor states describe one whole step: work out directions and queues from them."""
+        if self.corridor is None or not self._reported:
+            return []
+        self._reported = set()
+        return self.corridor.update(self._step_ts, self.traffic)
+
     def on_traffic(self, sensor_id: int, ts, speed: float) -> list[str]:
-        events = self._tick(ts)
-        if sensor_id in self.traffic and (t := self.traffic[sensor_id].update(ts, speed)):
+        if sensor_id not in self.traffic:
+            return self._tick(ts)
+        events = []
+        if self._step_ts is None or ts > self._step_ts:
+            events += self._close_step()      # some sensors were silent in the previous step
+            self._step_ts = ts
+        events += self._tick(ts)
+        if (t := self.traffic[sensor_id].update(ts, speed)):
             events.append(f"sensor {sensor_id}: {t[0]} -> {t[1]}")
+        if ts == self._step_ts:
+            self._reported.add(sensor_id)
+            if len(self._reported) == len(self.traffic):
+                events += self._close_step()
         return events
 
     def on_weather(self, variable: str, ts, value: float) -> list[str]:
@@ -301,6 +337,7 @@ class TwinStates:
             },
             "sensors": {s: {"state": t.state, "code": t.code, "speed": t.speed, "forecast": t.forecast}
                         for s, t in self.traffic.items()},
+            "directions": self.corridor.snapshot() if self.corridor else {},
             "counts": {st: sum(t.state == st for t in self.traffic.values()) for st in TRAFFIC_CODE},
         }
 
