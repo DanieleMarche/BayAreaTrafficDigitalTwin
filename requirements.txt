@@ -1,26 +1,22 @@
-# MQTT messaging (producer and consumer)
-paho-mqtt>=2.0
- 
-# Reading and handling PEMS-BAY and weather data
-pandas>=2.0
-numpy>=1.24
-h5py>=3.9
- 
-confluent-kafka
-networkx
+# Packages needed to run the twin (Python 3.12 or later), also installed in the Docker image.
+# The versions are fixed so that it runs the same everywhere; the models in ml/models/
+# were saved with this version of scikit-learn.
+
+# Data
+pandas==3.1.1
+numpy==2.5.4
+h5py==3.16.0
+
+# Kafka client
+confluent-kafka==2.16.1
 
 # InfluxDB 3 client (imported as influxdb_client_3)
-influxdb3-python>=0.10
- 
-# Load environment variables from a .env file (hosts, ports, passwords)
-python-dotenv>=1.0
+influxdb3-python==0.21.0
 
+# Machine learning
+scikit-learn==1.9.1
+joblib==1.6.0
 
-#visualisation dependencies
-streamlit
-plotly
-
-#other dependencies not added earlier
-osmnx
-joblib
-scikit-learn
+# Dashboard
+streamlit==1.67.0
+plotly==7.2.0

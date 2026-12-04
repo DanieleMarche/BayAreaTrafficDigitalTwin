@@ -64,6 +64,7 @@ class InfluxWriter:
         """A new replay: tag the next rows with its run_id.
         forecast_from: end of the ML training period, no forecasts before it."""
         self.flush()
+        self.enabled = self.client is not None   # try again if InfluxDB was down during the previous replay
         self.run_id = run_id
         self._add(Point("runs").tag("run_id", run_id).field("start", str(start))
                   .field("forecast_from", str(forecast_from)).time(pd.Timestamp.now("UTC").to_pydatetime()))

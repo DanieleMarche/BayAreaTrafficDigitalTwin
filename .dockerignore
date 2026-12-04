@@ -1,0 +1,11 @@
+# Not needed to run the twin
+.git
+.venv*
+venv
+cache
+**/__pycache__
+**/.DS_Store
+.env
+**/*.h5
+**/*.graphml
+**/*.png

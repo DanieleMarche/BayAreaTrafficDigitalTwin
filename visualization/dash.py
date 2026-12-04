@@ -6,8 +6,7 @@ and redraws itself when the twin moves on. From the general to the detail:
     1. state of the two directions and weather
     2. map of the road, now or as forecast in 15 / 30 minutes, with the active queues
     3. queues and events
-    4. how the congestion moved along the road in the last hours
-    5. one sensor: state now, forecast states, speed history
+    4. one sensor: state now, forecast states, speed history
 
 Run it from the repo root: streamlit run visualization/dash.py
 """
@@ -38,15 +37,13 @@ LOCAL_TZ = "America/Los_Angeles"
 
 # Colours checked for colour blindness (the usual green/red pair is not distinguishable);
 # every state also has its own symbol, so the colour is never the only clue.
-# 'wash' is the colour of large areas: free flow stays in the background, congestion stands out.
 STATES = {
-    "FREE_FLOW": {"label": "Free flow", "colour": "#00b894", "wash": "#12352e", "symbol": "circle", "icon": ":green[●]"},
-    "SLOW": {"label": "Slow", "colour": "#fbb315", "wash": "#fbb315", "symbol": "diamond", "icon": ":yellow[◆]"},
-    "CONGESTED": {"label": "Congested", "colour": "#dc3c3d", "wash": "#dc3c3d", "symbol": "square", "icon": ":red[■]"},
-    "UNKNOWN": {"label": "Unknown", "colour": "#8a8a8a", "wash": "#3a3a3a", "symbol": "circle-open", "icon": ":gray[○]"},
+    "FREE_FLOW": {"label": "Free flow", "colour": "#00b894", "symbol": "circle", "icon": ":green[●]"},
+    "SLOW": {"label": "Slow", "colour": "#fbb315", "symbol": "diamond", "icon": ":yellow[◆]"},
+    "CONGESTED": {"label": "Congested", "colour": "#dc3c3d", "symbol": "square", "icon": ":red[■]"},
+    "UNKNOWN": {"label": "Unknown", "colour": "#8a8a8a", "symbol": "circle-open", "icon": ":gray[○]"},
 }
-STATE_OF_CODE = ["UNKNOWN", "FREE_FLOW", "SLOW", "CONGESTED"]      # TRAFFIC_CODE in twin/states.py
-SLOW_BELOW, CONGESTED_BELOW = 0.75, 0.50                           # same thresholds as twin/states.py
+SLOW_BELOW, CONGESTED_BELOW = 0.75, 0.50      # same thresholds as twin/states.py
 TRENDS = {"FORMED": "✳ Just formed", "GROWING": "↗ Growing", "STABLE": "→ Stable", "SHRINKING": "↘ Shrinking"}
 DIRECTIONS = {"NB": ("Northbound", "San José → Sunnyvale"), "SB": ("Southbound", "Sunnyvale → San José")}
 
@@ -238,28 +235,6 @@ def road_map(road, queues, selected, zoom):
                              itemdoubleclick=False))
 
 
-def space_time(road, history, direction):
-    """State of every section (vertical) over time (horizontal): a queue is a red area, its slope is its speed."""
-    d = road[road["direction"] == direction]
-    codes = (history.pivot_table(index="sensor_id", columns="time", values="state_code", aggfunc="last")
-             .reindex(d["sensor_id"]))
-    times = codes.columns.tz_localize(None)      # local time, as text on the axis
-    # Vertical axis: km from San José for both directions, so the two charts show the same places
-    borders = d["start_km"].tolist() + [d["end_km"].iloc[-1]]
-    if direction == "SB":
-        borders = [borders[-1] - km for km in borders]
-    names = codes.map(lambda c: "Unknown" if pd.isna(c) else STATES[STATE_OF_CODE[int(c)]]["label"])
-    colours = [STATES[s]["wash"] for s in STATE_OF_CODE]
-    fig = go.Figure(go.Heatmap(
-        z=codes.fillna(0), x=times, y=borders, zmin=-0.5, zmax=3.5, showscale=False,
-        colorscale=[[(i + k) / 4, c] for i, c in enumerate(colours) for k in (0, 1)],
-        customdata=names, text=[[s] * len(times) for s in codes.index],
-        hovertemplate="%{x|%H:%M} · sensor %{text}<br><b>%{customdata}</b><extra></extra>",
-    ))
-    return style(fig, 260, xaxis=dict(tickformat="%H:%M", showgrid=False),
-                 yaxis=dict(title="km from San José", showgrid=False, zeroline=False))
-
-
 def speed_chart(history, forecasts, free_flow):
     """Measured speed, and the speed the model had forecast 30 minutes earlier for the same moment."""
     fig = go.Figure()
@@ -325,7 +300,7 @@ since = (now - pd.Timedelta(hours=HISTORY_HOURS)).tz_convert("UTC").strftime("%Y
 recent = f"{run_filter} AND time >= '{since}' ORDER BY time"
 
 road = load_road()
-sensor_history = load(f"SELECT time, sensor_id, state, state_code, speed FROM sensor_state WHERE {recent}", version)
+sensor_history = load(f"SELECT time, sensor_id, state, speed FROM sensor_state WHERE {recent}", version)
 forecast_history = load("SELECT time, sensor_id, speed_15min, state_15min, speed_30min, state_30min "
                         f"FROM forecast WHERE {recent}", version)
 direction_history = load(f"SELECT * FROM direction_state WHERE {recent}", version)
@@ -503,20 +478,7 @@ with events_column:
 
 
 # ---------------------------------------------------------
-# 10. HOW THE CONGESTION MOVED
-# ---------------------------------------------------------
-
-st.subheader(f"Last {HISTORY_HOURS} hours along the road")
-st.caption("Each row is a stretch of road, each column a 5-minute step: "
-           + " · ".join(state_label(s) for s in STATES) + ". Northbound traffic moves up, southbound traffic moves down.")
-for column, (direction, (name, places)) in zip(st.columns(2), DIRECTIONS.items()):
-    column.markdown(f"**{name}** · {places}")
-    column.plotly_chart(space_time(road, sensor_history, direction), key=f"space_time_{direction}", theme=None,
-                        config={"displayModeBar": False})
-
-
-# ---------------------------------------------------------
-# 11. ONE SENSOR
+# 10. ONE SENSOR
 # ---------------------------------------------------------
 
 st.subheader("Sensor details")

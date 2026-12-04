@@ -1,0 +1,17 @@
+# Dashboard theme: dark, with the state colours of visualization/dash.py
+[theme]
+base = "dark"
+primaryColor = "#338ced"
+backgroundColor = "#121212"
+secondaryBackgroundColor = "#1f1f1f"
+greenColor = "#00b894"
+yellowColor = "#fbb315"
+redColor = "#dc3c3d"
+grayColor = "#8a8a8a"
+greenTextColor = "#00b894"
+yellowTextColor = "#fbb315"
+redTextColor = "#dc3c3d"
+grayTextColor = "#8a8a8a"
+
+[browser]
+gatherUsageStats = false

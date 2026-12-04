@@ -1,7 +1,14 @@
+# The whole digital twin:   docker compose up --build   ->   dashboard on http://localhost:8501
+#
+#   producer --> kafka --> consumer --> influxdb --> dashboard
+#
+# Each service starts when the ones it needs are ready: the consumer follows only
+# the replays that start after it, so the producer is the last one.
+
 services:
   # KRaft handles the coordination (no separate Zookeeper needed)
   kafka:
-    image: apache/kafka:latest
+    image: apache/kafka:4.3.1
     container_name: digital_twin_kafka
     ports:
       - "9092:9092"
@@ -9,7 +16,7 @@ services:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: 'broker,controller'
       # PLAINTEXT: clients on the host (localhost:9092)
-      # DOCKER: other containers on the compose network (kafka:29092), e.g. kafka-ui
+      # DOCKER: other containers on the compose network (kafka:29092)
       KAFKA_LISTENERS: 'PLAINTEXT://0.0.0.0:9092,DOCKER://0.0.0.0:29092,CONTROLLER://0.0.0.0:9093'
       KAFKA_ADVERTISED_LISTENERS: 'PLAINTEXT://localhost:9092,DOCKER://kafka:29092'
       KAFKA_CONTROLLER_LISTENER_NAMES: 'CONTROLLER'
@@ -25,10 +32,15 @@ services:
       CLUSTER_ID: 'MkU3OEVBNTcwNTJENDM2Qk'
       # Never delete messages by age: records carry 2017 event-time timestamps
       KAFKA_LOG_RETENTION_MS: -1
+    healthcheck:
+      test: ["CMD", "nc", "-z", "localhost", "29092"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
 
   # Web UI to browse topics and messages: http://localhost:8080
   kafka-ui:
-    image: kafbat/kafka-ui:latest
+    image: kafbat/kafka-ui:v1.5.1
     container_name: digital_twin_kafka_ui
     ports:
       - "8080:8080"
@@ -36,16 +48,70 @@ services:
       KAFKA_CLUSTERS_0_NAME: digital-twin
       KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
     depends_on:
-      - kafka
+      kafka:
+        condition: service_healthy
 
+  # In memory: the data is lost when the container restarts
   influxdb:
-    image: influxdb:3-core
+    image: influxdb:3.12.3-core
     container_name: digital_twin_influxdb
     ports:
       - "8181:8181"
-    command: 
+    command:
       - influxdb3
       - serve
       - --node-id=node0
       - --object-store=memory
       - --without-auth
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:8181/health"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+
+  # The twin: state machines, directions, queues and forecasts
+  consumer:
+    build: .
+    container_name: digital_twin_consumer
+    command: ["python", "stream/rep_consumer.py"]
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      INFLUX_HOST: http://influxdb:8181
+      TWIN_READY_FILE: /run/twin/ready
+    tmpfs: /run/twin        # emptied when the container stops, so an old ready file is never found
+    healthcheck:
+      test: ["CMD", "test", "-f", "/run/twin/ready"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+    depends_on:
+      kafka:
+        condition: service_healthy
+      influxdb:
+        condition: service_healthy
+
+  # The replay. 'command' holds the options of stream/producer.py; for another replay:
+  #   docker compose stop producer
+  #   docker compose run --rm producer --start "2017-06-14 15:00" --speed 120
+  producer:
+    build: .
+    container_name: digital_twin_producer
+    entrypoint: ["python", "stream/producer.py"]
+    command: ["--start", "2017-06-07 06:00", "--speed", "60"]     # a Wednesday, before the morning rush hour
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+    depends_on:
+      consumer:
+        condition: service_healthy
+
+  dashboard:
+    build: .
+    container_name: digital_twin_dashboard
+    command: ["streamlit", "run", "visualization/dash.py", "--server.headless=true"]
+    ports:
+      - "8501:8501"
+    environment:
+      INFLUX_HOST: http://influxdb:8181
+    depends_on:
+      influxdb:
+        condition: service_healthy

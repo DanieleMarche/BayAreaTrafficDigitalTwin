@@ -1,11 +1,10 @@
 import json
+import os
 import time
 from pathlib import Path
 
-import networkx as nx
-import osmnx as ox
 import pandas as pd
-from confluent_kafka import Consumer, KafkaError, KafkaException, TopicPartition, OFFSET_END
+from confluent_kafka import Consumer, KafkaError, KafkaException, TopicPartition
 from confluent_kafka.admin import AdminClient, NewTopic
 
 import sys
@@ -17,15 +16,11 @@ from twin.corridor import load_corridor  # noqa: E402
 from twin.influx_writer import InfluxWriter  # noqa: E402
 
 # 1. Configuration
-BOOTSTRAP_SERVERS = 'localhost:9092'
+BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")   # kafka:29092 inside Docker
+# File created when the consumer is ready to follow a replay (used by docker-compose.yml to start the producer)
+READY_FILE = os.getenv("TWIN_READY_FILE")
 ROOT_DIR = Path(__file__).resolve().parent.parent
 SENSORS_SUBSET = ROOT_DIR / "data" / "processing" / "pems_bay_subset_us101_45_v2.csv"
-# PEMS-BAY sensor coordinates (no header: sensor_id, lat, lon)
-SENSOR_LOCATIONS_FILE = ROOT_DIR / "data" / "graph_sensor_locations_bay.csv"
-# Local cache of the OSM road network, so it is downloaded only once
-ROAD_GRAPH_CACHE = ROOT_DIR / "data" / "processing" / "bay_road_network.graphml"
-# Set to True to print the road distance between every pair of sensors (slow)
-PRINT_SENSOR_DISTANCES = False
 
 # Same sensor subset replayed by stream/producer.py
 SELECTED_SENSORS = pd.read_csv(SENSORS_SUBSET)['sensor_id'].tolist()
@@ -41,124 +36,7 @@ WEATHER_TOPICS = [f"weather.{WEATHER_STATION}.{v.replace('_', '-')}" for v in WE
 # One message per replay, sent by the producer before the sensor streams
 INITIAL_SITUATION_TOPIC = "twin.initial-situation"
 
-# 2. Sensor locations
-sensor_locations = pd.read_csv(
-    SENSOR_LOCATIONS_FILE,
-    header=None,
-    names=["sensor_id", "lat", "lon"]
-)
-
-# Only use the selected sensors
-selected_locations = sensor_locations[
-    sensor_locations["sensor_id"].isin(SELECTED_SENSORS)
-].reset_index(drop=True)
-
-missing = set(SELECTED_SENSORS) - set(selected_locations["sensor_id"])
-if missing:
-    print(f"Warning: no location found for sensors {sorted(missing)}; their messages will be ignored.")
-
-# Bounding box around the selected sensors only
-north = selected_locations['lat'].max()
-south = selected_locations['lat'].min()
-east = selected_locations['lon'].max()
-west = selected_locations['lon'].min()
-
-print("Sensor boundaries:")
-print(f"north: {north}, south: {south}, east: {east}, west: {west}")
-
-# Add approximately 1 km of padding around the sensor boundaries
-padding = 0.01
-bbox = (west - padding, south - padding, east + padding, north + padding)  # (left, bottom, right, top)
-
-# 3. Road network (OpenStreetMap)
-if ROAD_GRAPH_CACHE.exists():
-    print(f"Loading cached road network from {ROAD_GRAPH_CACHE.name}...")
-    road_graph = ox.load_graphml(ROAD_GRAPH_CACHE)
-else:
-    print("Downloading road network...")
-    road_graph = ox.graph_from_bbox(bbox, network_type="drive", retain_all=True)
-    ox.save_graphml(road_graph, ROAD_GRAPH_CACHE)
-    print("Road network downloaded and cached.")
-
-print(f"Road intersections: {len(road_graph.nodes)}")
-print(f"Road segments: {len(road_graph.edges)}")
-
-# 4. Map each sensor to its closest intersection and road segment
-lons = selected_locations["lon"].tolist()
-lats = selected_locations["lat"].tolist()
-nearest_nodes = ox.distance.nearest_nodes(road_graph, X=lons, Y=lats)
-nearest_edges = ox.distance.nearest_edges(road_graph, X=lons, Y=lats)
-
-sensor_ids = selected_locations["sensor_id"].tolist()
-sensor_to_road_node = dict(zip(sensor_ids, nearest_nodes))
-sensor_to_road_edge = {s: tuple(e) for s, e in zip(sensor_ids, nearest_edges)}
-
-# 5. Build sensor connectivity graph
-sensor_graph = nx.Graph()
-sensor_graph.add_nodes_from(sensor_to_road_edge.keys())
-
-for i, sensor_a in enumerate(sensor_ids):
-    u1, v1, key1 = sensor_to_road_edge[sensor_a]
-
-    for sensor_b in sensor_ids[i + 1:]:
-        u2, v2, key2 = sensor_to_road_edge[sensor_b]
-
-        # Connect sensors if their road segments share an endpoint
-        if {u1, v1} & {u2, v2}:
-            sensor_graph.add_edge(sensor_a, sensor_b)
-
-clusters = sorted(nx.connected_components(sensor_graph), key=len, reverse=True)
-
-print("\n--- SENSOR CONNECTIVITY ---")
-print(f"Total sensors: {len(sensor_ids)}")
-print(f"Connected clusters: {len(clusters)}")
-
-for i, cluster in enumerate(clusters, 1):
-    print(f"Cluster {i}: {len(cluster)} sensors")
-    print(sorted(cluster))
-
-print("\nSensor to road node mapping:")
-for sensor_id, road_node in sensor_to_road_node.items():
-    print(f"{sensor_id} -> {road_node}")
-print("Unique road nodes:", len(set(sensor_to_road_node.values())))
-
-if PRINT_SENSOR_DISTANCES:
-    print("\nDistances between sensor road nodes:")
-    for sensor_id, road_node in sensor_to_road_node.items():
-        for other_sensor_id, other_road_node in sensor_to_road_node.items():
-            if sensor_id < other_sensor_id:
-                try:
-                    distance = nx.shortest_path_length(
-                        road_graph, source=road_node, target=other_road_node, weight="length"
-                    )
-                    print(f"{sensor_id} -> {other_sensor_id}: {distance:.2f} metres")
-                except nx.NetworkXNoPath:
-                    print(f"{sensor_id} -> {other_sensor_id}: no road path")
-
-# Example: shortest road path between the first two mapped sensors
-if len(sensor_ids) >= 2:
-    a, b = sensor_ids[0], sensor_ids[1]
-    print(f"\nShortest road path between {a} and {b}:")
-    try:
-        path = nx.shortest_path(
-            road_graph, source=sensor_to_road_node[a], target=sensor_to_road_node[b], weight="length"
-        )
-        print(f"Road nodes in path: {len(path)}")
-        print(f"Path: {path}")
-    except nx.NetworkXNoPath:
-        print("No road path found.")
-
-print("\nMapped road segment information:")
-for sensor_id, (u, v, key) in sensor_to_road_edge.items():
-    edge_data = road_graph.edges[u, v, key]
-    print(
-        f"Sensor {sensor_id} -> edge {(u, v, key)}: "
-        f"length={float(edge_data['length']):.2f} metres, "
-        f"name={edge_data.get('name', 'Unknown')}, "
-        f"highway={edge_data.get('highway', 'Unknown')}"
-    )
-
-# 5. Twin state model (twin/states.py): one traffic state machine per sensor
+# 2. Twin state model (twin/states.py): one traffic state machine per sensor
 #    + the weather station (rain and visibility machines, derived condition)
 #    + the corridor (twin/corridor.py): state of the two directions, queues
 #    Every replay starts from a new twin, see start_run()
@@ -169,7 +47,7 @@ print(f"\nTwin state model initialised: {len(twin.traffic)} traffic sensors + we
 # Output to InfluxDB, read by the Streamlit dashboard (the twin keeps running if InfluxDB is down)
 writer = InfluxWriter()
 
-# 6. Setup Kafka Consumer
+# 3. Setup Kafka Consumer
 consumer_config = {
     'bootstrap.servers': BOOTSTRAP_SERVERS,
     'group.id': 'traffic-representation-group-v2',
@@ -188,11 +66,25 @@ for created in admin.create_topics([NewTopic(t, num_partitions=1, replication_fa
     except KafkaException as e:
         if e.args[0].code() != KafkaError.TOPIC_ALREADY_EXISTS:
             raise
-consumer.assign([TopicPartition(topic, 0, OFFSET_END) for topic in ALL_TOPICS])
+
+
+def end_of(topic, attempts=60):
+    """Position after the last message of a topic. A topic that was just created may need a moment to answer."""
+    for attempt in range(1, attempts + 1):
+        try:
+            return consumer.get_watermark_offsets(TopicPartition(topic, 0), timeout=10)[1]
+        except KafkaException:
+            if attempt == attempts:
+                raise
+            time.sleep(0.5)
+
+
+# The end is looked up now: OFFSET_END would be resolved later, when messages may already be arriving
+consumer.assign([TopicPartition(topic, 0, end_of(topic)) for topic in ALL_TOPICS])
 
 active_run = None   # run_id of the replay being followed; messages of other runs are ignored
 
-# 7. ML enrichment: speed forecasts, turned into forecast states by the twin
+# 4. ML enrichment: speed forecasts, turned into forecast states by the twin
 forecaster = SpeedForecaster()
 speed_history = {}        # timestamp -> {sensor_id: speed}, the last hour of readings
 last_forecast_ts = None   # latest 5-minute step that already has forecasts
@@ -280,6 +172,8 @@ def run_forecast(step_ts):
 
 
 print("\nListening for live streaming traffic updates from Kafka (start stream/producer.py now)...")
+if READY_FILE:
+    Path(READY_FILE).touch()
 
 WAIT_LOG_EVERY_S = 10.0
 last_log = time.monotonic()

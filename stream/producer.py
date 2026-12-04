@@ -1,9 +1,9 @@
 import argparse
 import json
 import math
+import os
 import sys
 import time
-import h5py
 import pandas as pd
 from pathlib import Path
 from confluent_kafka import Producer
@@ -18,7 +18,7 @@ from prepare_data import split_time  # noqa: E402
 from sensor_simulator.sensors import ReplayClock, Sensor, TrafficSensor, WeatherSensor  # noqa: E402
 
 # === CONFIGURATION ===
-BOOTSTRAP_SERVERS = 'localhost:9092'
+BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")   # kafka:29092 inside Docker
 DATA_TZ = "America/Los_Angeles"
 # One message per replay, sent before the sensor streams: the readings just before --start,
 # from which the twin works out its initial situation (see rep_consumer.py)
@@ -83,7 +83,8 @@ REPLAY_SPEED = args.speed
 RUN_ID = str(uuid.uuid4())
 
 ## === DATASET PATHS ===
-TRAFFIC_H5 = ROOT_DIR / "data" / "original_datasets" / "pems-bay.h5"
+# PEMS-BAY speeds of the selected sensors, extracted by data/processing/build_replay_data.py
+TRAFFIC_CSV = ROOT_DIR / "data" / "processing" / "pems_bay_us101_45.csv.gz"
 WEATHER_CSV = ROOT_DIR / "data" / "original_datasets" / "SJC.csv"
 SENSORS_SUBSET = ROOT_DIR / "data" / "processing" / "pems_bay_subset_us101_45_v2.csv"
 
@@ -118,44 +119,30 @@ SELECTED_SENSORS = pd.read_csv(SENSORS_SUBSET)['sensor_id'].tolist()
 producer = Producer({'bootstrap.servers': BOOTSTRAP_SERVERS})
 
 # Load and slice data
-print("Loading H5 dataset...")
+print("Loading traffic dataset...")
+traffic_df = pd.read_csv(TRAFFIC_CSV, index_col="timestamp", parse_dates=True)
+traffic_df.columns = traffic_df.columns.astype(int)
+traffic_df = traffic_df[SELECTED_SENSORS]
+traffic_df.index = traffic_df.index.tz_localize(DATA_TZ, ambiguous="infer", nonexistent="raise")
 
-# pems-bay.h5 was written by pandas 0.15 and pd.read_hdf fails on it with pandas >= 3,
-# so the frame is rebuilt directly from the HDF5 arrays
-with h5py.File(TRAFFIC_H5, 'r') as f:
-    g = f['speed']
-    # only the first column of the HDF5 dataset is used as the index, the rest are the sensor readings
-    index = pd.to_datetime(g['axis1'][:]).tz_localize(
-        DATA_TZ, ambiguous="infer", nonexistent="raise")
-    data_start, data_end = index[0], index[-1]
-    train_end = split_time(index)      # the ML models are trained on the data before this
-    start = start_arg if start_arg is not None else train_end
-    end = end_arg if end_arg is not None else data_end
-    if end < data_start or start > data_end:
-        parser.error(f"the dataset covers {data_start:%Y-%m-%d %H:%M} -> {data_end:%Y-%m-%d %H:%M}")
-    if start > end:
-        parser.error(f"--end ({end}) is before the default --start ({start}): "
-                     f"use --start to replay the ML training period")
+data_start, data_end = traffic_df.index[0], traffic_df.index[-1]
+train_end = split_time(traffic_df.index)      # the ML models are trained on the data before this
+start = start_arg if start_arg is not None else train_end
+end = end_arg if end_arg is not None else data_end
+if end < data_start or start > data_end:
+    parser.error(f"the dataset covers {data_start:%Y-%m-%d %H:%M} -> {data_end:%Y-%m-%d %H:%M}")
+if start > end:
+    parser.error(f"--end ({end}) is before the default --start ({start}): "
+                 f"use --start to replay the ML training period")
 
-    # only the rows between start and end are kept, the rest is discarded
-    i0 = index.searchsorted(start, side="left")
-    i1 = index.searchsorted(end, side="right")
-    df = pd.DataFrame(
-        g['block0_values'][i0:i1],
-        index=index[i0:i1],
-        columns=g['block0_items'][:],
-    )[SELECTED_SENSORS]
-    if df.empty:
-        parser.error(f"no data between {start} and {end}")
+# only the rows between start and end are kept, the rest is discarded
+df = traffic_df[(traffic_df.index >= start) & (traffic_df.index <= end)]
+if df.empty:
+    parser.error(f"no data between {start} and {end}")
 
-    # the rows just before the replay, for the initial situation
-    init_start = df.index[0] - pd.Timedelta(hours=args.init_hours)
-    i_init = index.searchsorted(init_start, side="left")
-    df_before = pd.DataFrame(
-        g['block0_values'][i_init:i0],
-        index=index[i_init:i0],
-        columns=g['block0_items'][:],
-    )[SELECTED_SENSORS]
+# the rows just before the replay, for the initial situation
+init_start = df.index[0] - pd.Timedelta(hours=args.init_hours)
+df_before = traffic_df[(traffic_df.index >= init_start) & (traffic_df.index < df.index[0])]
 
 # print the replay window and the approximate real time it will take to replay it
 hours = (df.index[-1] - df.index[0]).total_seconds() / 3600

@@ -1,0 +1,6 @@
+# Extra packages for the scripts that are not part of the running twin:
+# data/processing/build_corridor.py and stream/osm_mapping.py
+-r requirements.txt
+networkx==3.7
+matplotlib==3.11.2
+osmnx==2.2.0
