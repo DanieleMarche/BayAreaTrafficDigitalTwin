@@ -92,24 +92,15 @@ SENSORS_SUBSET = ROOT_DIR / "data" / "processing" / "pems_bay_subset_us101_45_v2
 WEATHER_TIMESTAMP_COL = "valid"
 WEATHER_STATION_COL = "station"
 
-# Units of the ASOS/METAR columns (Iowa Environmental Mesonet export)
+# The weather sensors of the twin, with their units: only the variables its state machines use (twin/states.py).
+# SJC.csv (ASOS/METAR, Iowa Environmental Mesonet export) also has temperature, humidity and wind.
 WEATHER_UNITS = {
-    "tmpc": "degC",           # air temperature
-    "dwpc": "degC",           # dew point
-    "relh": "%",              # relative humidity
-    "drct": "deg",            # wind direction
-    "sped": "mph",            # wind speed
-    "p01m": "mm",             # 1-hour precipitation
-    "vsby": "miles",          # visibility
-    "gust": "mph",            # wind gust
-    "peak_wind_gust": "mph",  # peak wind gust
+    "p01m": "mm",      # 1-hour precipitation
+    "vsby": "miles",   # visibility
 }
 
-# Variables published only when the event happens:
-#   p01m                  -> only when it rains (value != 0)
-#   gust, peak_wind_gust  -> reported by the station only when a gust occurs
-#                            (~7% / ~3% of the observations; 'M' otherwise)
-WEATHER_EVENT_VARIABLES = {"p01m", "gust", "peak_wind_gust"}
+# Variables published only when the event happens: p01m only when it rains (value != 0)
+WEATHER_EVENT_VARIABLES = {"p01m"}
 
 print(f"Starting replay run: {RUN_ID}")
 # Step 1 Compliance: Filter down to the selected sensors 
@@ -167,8 +158,7 @@ weather_df[WEATHER_TIMESTAMP_COL] = (
 )
 weather_df = weather_df.set_index(WEATHER_TIMESTAMP_COL).sort_index()
 station = str(weather_df[WEATHER_STATION_COL].iloc[0])
-# every column except the timestamp (now the index) and the station id is a measured variable
-weather_columns = [c for c in weather_df.columns if c != WEATHER_STATION_COL]
+weather_columns = list(WEATHER_UNITS)
 weather_df = weather_df[weather_columns].apply(pd.to_numeric, errors='coerce')
 weather_before = weather_df[(weather_df.index >= init_start) & (weather_df.index < T0)]
 # replay only the weather that falls inside the traffic time window
@@ -186,7 +176,7 @@ for col in weather_columns:
         variable=col.replace("_", "-"),
         readings=Sensor.readings_from_series(weather_df[col]),
         clock=clock, producer=producer, run_id=RUN_ID,
-        unit=WEATHER_UNITS.get(col),
+        unit=WEATHER_UNITS[col],
         mode=Sensor.MODE_EVENT if col in WEATHER_EVENT_VARIABLES else Sensor.MODE_PERIODIC,
     ))
 

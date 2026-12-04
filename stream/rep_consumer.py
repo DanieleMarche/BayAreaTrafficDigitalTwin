@@ -30,7 +30,7 @@ SENSOR_TOPICS = [f"traffic.{s}.speed" for s in SELECTED_SENSORS]
 # Weather topics written by sensor_simulator.sensors.WeatherSensor: weather.<station>.<variable>
 # (the producer replaces '_' with '-' in variable names)
 WEATHER_STATION = "SJC"
-WEATHER_VARIABLES = ["tmpc", "dwpc", "relh", "drct", "sped", "p01m", "vsby", "gust", "peak_wind_gust"]
+WEATHER_VARIABLES = ["p01m", "vsby"]      # rain and visibility, as in stream/producer.py
 WEATHER_TOPICS = [f"weather.{WEATHER_STATION}.{v.replace('_', '-')}" for v in WEATHER_VARIABLES]
 
 # One message per replay, sent by the producer before the sensor streams

@@ -23,7 +23,7 @@ Sensors
 | Class          | Measures                          | Mode      | Topic                         |
 |----------------|-----------------------------------|-----------|-------------------------------|
 | WeatherSensor  | ONE variable of ONE station       | periodic  | weather.<station>.<variable>  |
-|                | (e.g. temperature at SJC)         | or event  |                               |
+|                | (e.g. visibility at SJC)          | or event  |                               |
 |                |                                   | (config.) |                               |
 | TrafficSensor  | speed of ONE PEMS-BAY detector    | periodic  | traffic.<sensor_id>.speed     |
 
@@ -202,13 +202,12 @@ class Sensor(threading.Thread):
 # --------------------------------------------------------------------------- #
 class WeatherSensor(Sensor):
     """
-    A single variable of a weather station (e.g. temperature at SJC).
+    A single variable of a weather station (e.g. visibility at SJC).
     Each variable is a separate sensor: no per-station aggregation.
     Mode: configurable.
-      - periodic: publishes every observation (e.g. temperature, wind)
+      - periodic: publishes every observation (visibility)
       - event:    publishes only when the event occurs, i.e. value present and != 0
-                  (e.g. precipitation: a message only when it rains;
-                  wind gust / peak wind gust: a message only when a gust is reported)
+                  (precipitation: a message only when it rains)
     Topic: weather.<station>.<variable>
     """
 
